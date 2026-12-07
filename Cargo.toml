@@ -12,11 +12,12 @@ members = [
     # contract: its error table, from the host's own enum, and its
     # stellar-cli bindings, rewritten for plain Node (not published).
     "crates/soroban-sim-asset-errors",
-    # Generated copies of core, facade and the CLI's library against the
-    # protocol-30 host (scripts/sync-protocol-twins.py).
+    # Generated copies of core, facade, the CLI's library and the component
+    # against the protocol-30 host (scripts/sync-protocol-twins.py).
     "crates/soroban-sim-core-p30",
     "crates/soroban-sim-facade-p30",
     "crates/soroban-sim-cli-p30",
+    "crates/soroban-sim-component-p30",
 ]
 
 [workspace.package]
