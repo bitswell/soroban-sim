@@ -67,7 +67,8 @@ def main():
         # can reuse a binary pointing at an earlier, deleted extraction folder.
         env = dict(os.environ, CARGO_TARGET_DIR=str(isolated / "target"))
         run("cargo", "test", "--workspace", "--exclude", "soroban-sim-host", "--locked", cwd=isolated, env=env)
-        run("cargo", "build", "-p", "soroban-sim-component", "--target", "wasm32-wasip2", "--release", "--locked", cwd=isolated, env=env)
+        for component in ("soroban-sim-component", "soroban-sim-component-p30"):
+            run("cargo", "build", "-p", component, "--target", "wasm32-wasip2", "--release", "--locked", cwd=isolated, env=env)
         # Use Cargo's actual install interface against the normalized CLI package.
         destination = isolated / "installed"
         run("cargo", "install", "--path", str(isolated / directories["soroban-sim-cli"]), "--root", str(destination), "--locked", "--debug", cwd=isolated, env=env)

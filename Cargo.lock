@@ -2327,6 +2327,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "soroban-sim-component-p30"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde_json",
+ "soroban-env-host 30.0.0",
+ "soroban-sim-core-p30",
+ "soroban-sim-facade-p30",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "soroban-sim-core"
 version = "0.1.0"
 dependencies = [

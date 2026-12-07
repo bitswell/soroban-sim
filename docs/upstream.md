@@ -12,7 +12,8 @@ The live Testnet workbench pins:
 - `soroban-wasmi = 29.0.0`
 
 The CLI also links the protocol-30 host through the `-p30` crates:
-`soroban-env-host`, `soroban-simulation` and `stellar-xdr` 30.0.0. Those crates
+`soroban-env-host`, `soroban-simulation` and `stellar-xdr` 30.0.0.
+`soroban-sim-component-p30` builds the WASI component against the same host. Those crates
 apply transactions with the recording-mode host; there is no isolated
 protocol-30 application host yet.
 

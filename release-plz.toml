@@ -47,3 +47,8 @@ git_release_enable = false
 name = "soroban-sim-cli-p30"
 version_group = "sim"
 git_release_enable = false
+
+[[package]]
+name = "soroban-sim-component-p30"
+version_group = "sim"
+git_release_enable = false

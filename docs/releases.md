@@ -83,8 +83,8 @@ CI does not use it. The script runs `cargo package --workspace --locked` with
 verification enabled, then tests the extracted packages in a temporary
 workspace that has no access to repository fixtures. Only packaged siblings
 are patched in for this pre-publication consumer rehearsal. It also builds
-the packaged WASI component separately and installs the CLI through Cargo's
-actual install interface. Nothing is uploaded by these checks.
+both packaged WASI components (protocol 29 and protocol 30) separately and
+installs the CLI through Cargo's actual install interface. Nothing is uploaded by these checks.
 
 The root `fixtures/`, `wit/`, example plans and browser test snapshot are the
 authoring sources. After changing them, run `scripts/sync-package-assets.py` and
@@ -144,6 +144,9 @@ consumer; the release dependency-graph check rejects that configuration.
 
 `soroban-sim-core-p30`, `soroban-sim-facade-p30` and `soroban-sim-cli-p30` let
 the `soroban-sim` binary link the protocol-30 host beside the protocol-29 one.
+`soroban-sim-component-p30` is the WASI component built against that host, for
+browsers on protocol-30 networks; it also copies the component's WIT and parity
+captures.
 Their `src/` (and core's `include_bytes!` fixture contracts) are byte copies of
 the protocol-29 crates, written by `scripts/sync-protocol-twins.py`; only their
 manifests differ, pinning the 30.0.0 host, simulation and XDR crates under the
@@ -152,7 +155,8 @@ same dependency names. Edit the original crates, then run the script; the
 (`src/main.rs`, `src/host.rs`) are not copied.
 
 The twins are in the `sim` version group and publish before the CLI, which
-depends on `soroban-sim-cli-p30`. Their crates.io names need the same
+depends on `soroban-sim-cli-p30`; `soroban-sim-component-p30` publishes after
+`soroban-sim-facade-p30`. Their crates.io names need the same
 availability check and owners as the other packages before the first release
 that contains them.
 
@@ -191,7 +195,7 @@ soroban-sim --version
 soroban-sim --help
 ```
 
-Also check the five crates.io entries, intended owners, docs.rs builds and the
+Also check the crates.io entries, intended owners, docs.rs builds and the
 release's checksums. Source publication does not automatically publish the npm
 package. The optional distribution of a prebuilt WASI component can be added
 independently; its Rust source package is included in this pipeline.
