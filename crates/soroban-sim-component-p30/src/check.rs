@@ -43,7 +43,10 @@ mod tests {
     //! whose passkey (a WebAuthn `External` signer, checked by a verifier
     //! contract) authorizes the account's own `execute` of a call on a
     //! do-nothing target. The ledger is built entry by entry, so every test
-    //! states exactly what the check is given.
+    //! states exactly what the check is given. Beside it: a contract that
+    //! reaches the account's `execute` through `try_call`, and an account
+    //! that delegates its authorization to a G address with an entry of its
+    //! own.
 
     use super::*;
     use crate::{CheckLedger, LedgerEntry};
@@ -51,16 +54,16 @@ mod tests {
     use soroban_env_host::xdr::{
         ContractDataDurability, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
         FeeBumpTransactionInnerTx, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, LedgerEntry as XdrLedgerEntry,
-        LedgerEntryData, Memo, MuxedAccount, Operation, OperationBody, Preconditions, ScBytes, ScMap,
-        ScMapEntry, ScNonceKey, ScSymbol, ScVal, ScVec, SequenceNumber, SorobanAddressCredentials,
+        LedgerEntryData, LedgerKeyContractData, Memo, MuxedAccount, Operation, OperationBody, Preconditions, ScAddress,
+        ScBytes, ScMap, ScMapEntry, ScNonceKey, ScSymbol, ScVal, ScVec, SequenceNumber, SorobanAddressCredentials,
         SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
         Transaction, TransactionExt, TransactionV1Envelope, Uint256,
     };
     use soroban_sim_core::session::{
-        network_id, sign_auth_entry, AuthSigner, Ed25519Key, ExternalKey, OzDigest, OzSigner, Secp256r1Key,
+        auth_payload, network_id, sign_auth_entry, AuthSigner, Ed25519Key, ExternalKey, OzDigest, OzSigner, Secp256r1Key,
         ADDR_OZ_V1_DOMAIN,
     };
-    use soroban_sim_core::{contract_address, contract_code_entry, contract_data_key, contract_instance_entry, contract_instance_key};
+    use soroban_sim_core::{account_entry, contract_address, contract_code_entry, contract_data_key, contract_instance_entry, contract_instance_key};
 
     const PASSPHRASE: &str = "soroban-sim check tests ; 2026";
     const LEDGER: u32 = 10_000_000;
@@ -69,6 +72,8 @@ mod tests {
     const VERIFIER: [u8; 32] = [0xB1; 32];
     /// The do-nothing target: on no network, so the caller supplies it.
     const TARGET: [u8; 32] = [0xC1; 32];
+    const TRY_CALLER: [u8; 32] = [0xD1; 32];
+    const DELEGATING: [u8; 32] = [0xE1; 32];
     const NONCE: i64 = 42;
     const WEBAUTHN_VERIFIER: u32 = 2;
     const ADDR_OZ_V1: u32 = 1;
@@ -133,6 +138,21 @@ mod tests {
             .collect()
     }
 
+    /// The G address the delegating account's `__check_auth` asks.
+    fn delegate() -> Ed25519Key {
+        Ed25519Key::throwaway("delegate")
+    }
+
+    fn delegate_nonce_key() -> Vec<u8> {
+        LedgerKey::ContractData(LedgerKeyContractData {
+            contract: ScAddress::Account(delegate().account_id()),
+            key: ScVal::LedgerKeyNonce(ScNonceKey { nonce: NONCE }),
+            durability: ContractDataDurability::Temporary,
+        })
+        .to_xdr(Limits::none())
+        .unwrap()
+    }
+
     fn nonce_key(account: [u8; 32]) -> Vec<u8> {
         contract_data_key(account, ScVal::LedgerKeyNonce(ScNonceKey { nonce: NONCE }), ContractDataDurability::Temporary)
             .to_xdr(Limits::none())
@@ -140,12 +160,15 @@ mod tests {
     }
 
     /// Everything the self-execute call reads: settings, the account (and a
-    /// second account with the same passkey), its verifier, the target, and
-    /// the proof's nonce proven unused.
+    /// second account with the same passkey), its verifier, the target, a
+    /// contract that calls the account's `execute` through `try_call`, the
+    /// delegating account and its G-address signer, and every proof's nonce
+    /// proven unused.
     fn ledger() -> CheckLedger {
-        let (account, verifier, target) = (wasm("smart_account"), wasm("verifier"), wasm("add_i32"));
+        let (account, verifier, target, try_caller, delegating) =
+            (wasm("smart_account"), wasm("verifier"), wasm("add_i32"), wasm("try_caller"), wasm("delegating_account"));
         let mut entries = settings();
-        for code in [&account, &verifier, &target] {
+        for code in [&account, &verifier, &target, &try_caller, &delegating] {
             entries.push(present(contract_code_entry(code).unwrap()));
         }
         for id in [ACCOUNT, OTHER_ACCOUNT] {
@@ -153,13 +176,17 @@ mod tests {
         }
         entries.push(present(contract_instance_entry(VERIFIER, &verifier, Some(storage(vec![(sym("KIND"), ScVal::U32(WEBAUTHN_VERIFIER))]))).unwrap()));
         entries.push(present(contract_instance_entry(TARGET, &target, None).unwrap()));
+        entries.push(present(contract_instance_entry(TRY_CALLER, &try_caller, None).unwrap()));
+        let signer = storage(vec![(sym("signer"), ScVal::Address(ScAddress::Account(delegate().account_id())))]);
+        entries.push(present(contract_instance_entry(DELEGATING, &delegating, Some(signer)).unwrap()));
+        entries.push(present(account_entry(delegate().public_key())));
         CheckLedger {
             protocol_version: soroban_env_host::meta::INTERFACE_VERSION.protocol,
             sequence_number: LEDGER,
             close_time: 1_790_000_000,
             base_reserve: 5_000_000,
             entries,
-            known_absent_keys: vec![nonce_key(ACCOUNT), nonce_key(OTHER_ACCOUNT)],
+            known_absent_keys: vec![nonce_key(ACCOUNT), nonce_key(OTHER_ACCOUNT), nonce_key(DELEGATING), delegate_nonce_key()],
         }
     }
 
@@ -260,8 +287,8 @@ mod tests {
 
     #[test]
     fn a_garbage_signed_entry_the_call_never_asks_for_is_refused() {
-        // The call succeeds without asking ACCOUNT, so nothing would check
-        // this signature.
+        // The call succeeds without asking ACCOUNT, so nothing checks this
+        // signature or consumes its nonce.
         let reason = refused(check(envelope(add(), vec![garbage_signed()]), ledger()));
         assert_unused(&reason, ACCOUNT);
     }
@@ -328,10 +355,110 @@ mod tests {
 
     #[test]
     fn a_passkey_the_account_does_not_hold_is_refused() {
-        let stranger = ExternalKey::WebAuthn { key: Secp256r1Key::throwaway("stranger"), credential_id: b"credential".to_vec() };
-        let reason = refused(check(envelope(execute(ACCOUNT), vec![proof(ACCOUNT, stranger, LEDGER + 10)]), ledger()));
+        let reason = refused(check(envelope(execute(ACCOUNT), vec![proof(ACCOUNT, stranger(), LEDGER + 10)]), ledger()));
         // The account's own UnknownSigner (1), before any verifier runs.
         assert!(reason.contains("Contract(1)") && !reason.contains("verify"), "{reason}");
+        assert!(reason.contains("failed account authentication"), "{reason}");
+    }
+
+    /// `try_caller.<function>(ACCOUNT, target, "add", [1, 2])`: the account's
+    /// `execute`, reached through a `try_call` that catches its failure.
+    fn through_try_caller(function: &str) -> InvokeContractArgs {
+        let mut args = vec![ScVal::Address(contract_address(ACCOUNT))];
+        args.extend(execute(ACCOUNT).args.to_vec());
+        InvokeContractArgs {
+            contract_address: contract_address(TRY_CALLER),
+            function_name: ScSymbol(function.try_into().unwrap()),
+            args: args.try_into().unwrap(),
+        }
+    }
+
+    fn try_execute() -> InvokeContractArgs {
+        through_try_caller("try_execute")
+    }
+
+    fn stranger() -> ExternalKey {
+        ExternalKey::WebAuthn { key: Secp256r1Key::throwaway("stranger"), credential_id: b"credential".to_vec() }
+    }
+
+    #[test]
+    fn a_passkey_signed_execute_behind_a_try_call_is_accepted() {
+        let outcome = check(envelope(try_execute(), vec![proof(ACCOUNT, passkey(), LEDGER + 10)]), ledger());
+        assert!(matches!(outcome, Ok(CheckOutcome::Accepted)), "{outcome:?}");
+    }
+
+    /// The `try_call` catches the account's refusal and the call succeeds, but
+    /// the host rolled the entry's nonce back with the caught call.
+    #[test]
+    fn an_authorization_failure_caught_by_a_try_call_is_refused() {
+        let reason = refused(check(envelope(try_execute(), vec![proof(ACCOUNT, stranger(), LEDGER + 10)]), ledger()));
+        assert_unused(&reason, ACCOUNT);
+        assert!(reason.contains("failed account authentication"), "{reason}");
+    }
+
+    /// The same forgery after the contract has logged the host out of the
+    /// budget it records diagnostics on: the host reports no authorization
+    /// failure, and the nonce still says the entry was not verified.
+    #[test]
+    fn a_caught_authorization_failure_the_host_reports_nothing_about_is_refused() {
+        let call = through_try_caller("flood_try_execute");
+        let reason = refused(check(envelope(call, vec![proof(ACCOUNT, stranger(), LEDGER + 10)]), ledger()));
+        assert_unused(&reason, ACCOUNT);
+        assert!(!reason.contains("failed account authentication"), "the diagnostics were not exhausted: {reason}");
+    }
+
+    /// Two entries with one address and nonce: the host consumes the first,
+    /// and its nonce does not vouch for the second.
+    #[test]
+    fn an_unused_entry_sharing_a_consumed_nonce_is_refused() {
+        let auth = vec![proof(ACCOUNT, passkey(), LEDGER + 10), garbage_signed()];
+        let reason = refused(check(envelope(execute(ACCOUNT), auth), ledger()));
+        assert_unused(&reason, ACCOUNT);
+    }
+
+    /// `delegating.guarded(7)` with the delegating account's entry, and the
+    /// separate entry its `__check_auth` asks `key`'s G address for: that
+    /// address's authorization of `__check_auth(payload)`.
+    fn delegated(key: &Ed25519Key) -> TransactionEnvelope {
+        let guarded = InvokeContractArgs {
+            contract_address: contract_address(DELEGATING),
+            function_name: ScSymbol("guarded".try_into().unwrap()),
+            args: vec![ScVal::U32(7)].try_into().unwrap(),
+        };
+        let credentials = |address| SorobanAddressCredentials {
+            address,
+            nonce: NONCE,
+            signature_expiration_ledger: LEDGER + 10,
+            signature: ScVal::Void,
+        };
+        let entry = |address, call| SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::Address(credentials(address)),
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(call),
+                sub_invocations: Default::default(),
+            },
+        };
+        let account = entry(contract_address(DELEGATING), guarded.clone());
+        let payload = auth_payload(network_id(PASSPHRASE), &credentials(contract_address(DELEGATING)), &account, None).unwrap();
+        let check_auth = InvokeContractArgs {
+            contract_address: contract_address(DELEGATING),
+            function_name: ScSymbol("__check_auth".try_into().unwrap()),
+            args: vec![ScVal::Bytes(ScBytes(payload.to_vec().try_into().unwrap()))].try_into().unwrap(),
+        };
+        let mut signer = entry(ScAddress::Account(delegate().account_id()), check_auth);
+        sign_auth_entry(&mut signer, &AuthSigner::classic(vec![key.clone()]), network_id(PASSPHRASE), LEDGER + 10).unwrap();
+        envelope(guarded, vec![account, signer])
+    }
+
+    #[test]
+    fn a_delegated_signers_own_entry_is_accepted() {
+        let outcome = check(delegated(&delegate()), ledger());
+        assert!(matches!(outcome, Ok(CheckOutcome::Accepted)), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_delegated_signers_entry_signed_by_another_key_is_refused() {
+        let reason = refused(check(delegated(&Ed25519Key::throwaway("stranger")), ledger()));
         assert!(reason.contains("failed account authentication"), "{reason}");
     }
 

@@ -5,22 +5,23 @@
 //! `__check_auth`, exactly as on the network.
 //!
 //! The host checks an entry only when a `require_auth` in the call asks for
-//! it, and ignores the rest. So the call is run a second time in recording
-//! mode to learn which authorizations it requires, and a supplied entry that
-//! is not matched to one of them is refused: accepted means every supplied
-//! entry was consumed and verified. The match fails closed; see
-//! [`check_authorization`] for the entries it refuses although the host would
-//! verify them.
+//! it, and ignores the rest. A contract can also catch a failed authorization
+//! with `try_call` and still succeed. So success alone does not say an entry
+//! was verified; its nonce does. The host consumes an entry's nonce when it
+//! authenticates the entry, and rolls that back with the call the
+//! authentication failed in. A supplied entry whose nonce the run did not
+//! consume is refused.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use soroban_env_host::e2e_invoke::RecordingInvocationAuthMode;
 use soroban_env_host::xdr::{
-    AccountId, ContractEventBody, DiagnosticEvent, HostFunction, LedgerKey, Limits, OperationBody, ScAddress,
-    ScError, ScVal, SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanCredentials, TransactionEnvelope,
+    AccountId, ContractDataDurability, ContractEventBody, DiagnosticEvent, HostFunction, LedgerEntryData, LedgerKey,
+    LedgerKeyContractData, Limits, OperationBody, ScAddress, ScError, ScNonceKey, ScVal, SorobanAddressCredentials,
+    SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanCredentials, TransactionEnvelope,
     TransactionV1Envelope, WriteXdr,
 };
-use soroban_env_host::{meta, HostError, LedgerInfo};
+use soroban_env_host::{meta, LedgerInfo};
 use soroban_simulation::simulation::{simulate_invoke_host_function_op, SimulationAdjustmentConfig};
 use soroban_simulation::NetworkConfig;
 use std::rc::Rc;
@@ -58,14 +59,14 @@ pub struct CheckRequest {
 /// What the host decided about the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
-    /// The call succeeded, every authorization it required was satisfied by
-    /// the supplied entries, and every supplied entry was consumed by a
-    /// `require_auth` and verified.
+    /// The call succeeded and the run consumed every supplied entry's nonce:
+    /// each entry was verified, by the host or by the account's own
+    /// `__check_auth`, and none was rolled back.
     Accepted,
     /// The host or a contract refused the call: the error and the diagnostics
-    /// that explain it. Or the call succeeded and a supplied entry was not
-    /// matched to any authorization it required: `unused-authorization-entry`,
-    /// then the entry's address and root function.
+    /// that explain it. Or the call succeeded and the run did not consume a
+    /// supplied entry's nonce: `unused-authorization-entry`, then the entry's
+    /// address and root function, then any errors the run reported.
     Refused(String),
     /// The call read these keys, which the ledger neither held nor listed as
     /// absent. Fetch them and check again.
@@ -83,22 +84,17 @@ pub enum CheckOutcome {
 /// call: it is authorized by the envelope's signatures, which this check does
 /// not verify, so accepting it would accept an unsigned authorization.
 ///
-/// A call that succeeds is run again in recording mode, and a supplied entry
-/// whose address and whole root invocation are not matched to an authorization
-/// that run records is refused as `unused-authorization-entry`: the check did
-/// not verify it. If the recording run itself fails, its error is the refusal.
+/// A call that succeeds is accepted only if the run created the nonce entry
+/// of every supplied entry. The host consumes a nonce when it authenticates
+/// an entry, so an entry no `require_auth` asked for is refused as
+/// `unused-authorization-entry`. So is an entry whose authentication failed
+/// in a call a contract caught with `try_call`, because the host rolls the
+/// nonce back with that call, and so is the second of two entries that share
+/// an address and a nonce, because the host can consume only one of them.
 ///
-/// Known limits. Recording is not the enforcing run, so the match fails
-/// closed: these entries are refused although the enforcing host would verify
-/// them.
-/// - An entry for a delegated or G-address signer that an account's
-///   `__check_auth` asks for: recording does not run `__check_auth`.
-/// - An entry whose signed tree differs from the tree the call requires, such
-///   as an extra signed sub-invocation.
-/// - Several entries for one address, which recording may merge into one
-///   tree.
-///
-/// Tracking exactly which entries the enforcing run consumed is future work.
+/// Accepted says every entry was verified. It does not say the call used
+/// every sub-invocation an entry signs: as on the network, the host accepts a
+/// signed tree that authorizes more than the call asks for.
 pub fn check_authorization(request: CheckRequest) -> Result<CheckOutcome> {
     let host_protocol = meta::INTERFACE_VERSION.protocol;
     if request.ledger.protocol_version != host_protocol {
@@ -108,15 +104,18 @@ pub fn check_authorization(request: CheckRequest) -> Result<CheckOutcome> {
         );
     }
     let (host_function, auth, source) = single_invocation(&request.transaction)?;
-    if auth.iter().any(|entry| matches!(entry.credentials, SorobanCredentials::SourceAccount)) {
-        return Ok(CheckOutcome::Refused(
-            "an authorization entry uses source-account credentials, which the envelope's signatures authorize; this check does not verify envelope signatures".into(),
-        ));
+    let mut nonces = Vec::with_capacity(auth.len());
+    for entry in &auth {
+        let Some(credentials) = address_credentials(&entry.credentials) else {
+            return Ok(CheckOutcome::Refused(
+                "an authorization entry uses source-account credentials, which the envelope's signatures authorize; this check does not verify envelope signatures".into(),
+            ));
+        };
+        nonces.push((entry, credentials, nonce_key(credentials)));
     }
 
     let ledger = request.ledger;
-    let snapshot =
-        Rc::new(ThreeStateSnapshot::new(ledger.entries.clone(), ledger.absent_keys.clone(), UnmappedPolicy::Unknown)?);
+    let snapshot = Rc::new(ThreeStateSnapshot::new(ledger.entries, ledger.absent_keys, UnmappedPolicy::Unknown)?);
     let probe = snapshot.clone();
     let network_config = match NetworkConfig::load_from_snapshot(snapshot.as_ref()) {
         Ok(config) => config,
@@ -139,22 +138,18 @@ pub fn check_authorization(request: CheckRequest) -> Result<CheckOutcome> {
     network_config.fill_config_fields_in_ledger_info(&mut ledger_info);
     let seed: [u8; 32] = Sha256::digest(request.transaction.to_xdr(Limits::none())?).into();
 
-    let run = |snapshot: Rc<ThreeStateSnapshot>, auth_mode| {
-        simulate_invoke_host_function_op(
-            snapshot,
-            &network_config,
-            &SimulationAdjustmentConfig::no_adjustments(),
-            &ledger_info,
-            host_function.clone(),
-            auth_mode,
-            &source,
-            seed,
-            true,
-        )
-        .context("running the call")
-    };
-
-    let enforced = run(snapshot, RecordingInvocationAuthMode::Enforcing(auth.clone()))?;
+    let enforced = simulate_invoke_host_function_op(
+        snapshot,
+        &network_config,
+        &SimulationAdjustmentConfig::no_adjustments(),
+        &ledger_info,
+        host_function,
+        RecordingInvocationAuthMode::Enforcing(auth.clone()),
+        &source,
+        seed,
+        true,
+    )
+    .context("running the call")?;
     // A read of an unknown key is the authoritative needs-state signal; the
     // failure it caused is not the host's verdict.
     let needed = probe.take_needed();
@@ -162,52 +157,58 @@ pub fn check_authorization(request: CheckRequest) -> Result<CheckOutcome> {
         return Ok(CheckOutcome::NeedsState(needed));
     }
     if let Err(e) = enforced.invoke_result {
-        return Ok(CheckOutcome::Refused(refusal(&e, &enforced.diagnostic_events)));
+        return Ok(CheckOutcome::Refused(refusal(format!("{:?}", e.error), &enforced.diagnostic_events)));
     }
 
-    // The host ignores an entry no `require_auth` asks for, so success alone
-    // does not say every entry was verified. What the call requires is what it
-    // records. Recording reads a nonce of its own making, which no ledger
-    // lists; the enforcing run has shown every other key the call reads is
-    // known, so here an unlisted key is absent.
-    let recording = Rc::new(ThreeStateSnapshot::new(ledger.entries, ledger.absent_keys, UnmappedPolicy::Absent)?);
-    let recorded = run(recording, RecordingInvocationAuthMode::recording(false, false))?;
-    // Defensive: not reachable through the public API today, because
-    // recording runs only after the enforcing run succeeded on the same
-    // ledger.
-    if let Err(e) = recorded.invoke_result {
-        return Ok(CheckOutcome::Refused(refusal(&e, &recorded.diagnostic_events)));
-    }
-    let mut required = recorded.auth;
-    for entry in &auth {
-        let signer = credentials_address(&entry.credentials, &source);
-        let consumed = required.iter().position(|r| {
-            credentials_address(&r.credentials, &source) == signer && r.root_invocation == entry.root_invocation
-        });
-        match consumed {
-            Some(index) => {
-                required.swap_remove(index);
-            }
-            None => {
-                return Ok(CheckOutcome::Refused(format!(
-                    "unused-authorization-entry: the entry of {} authorizing {} was not matched to any authorization the call required, so the check did not verify it",
-                    address(&signer),
+    // The host consumes an entry's nonce when it authenticates the entry, and
+    // rolls it back with the call the authentication failed in. Ledger
+    // changes, unlike diagnostics, do not depend on the shadow budget.
+    let created: Vec<LedgerKey> = enforced
+        .modified_entries
+        .iter()
+        .filter(|diff| diff.state_before.is_none())
+        .filter_map(|diff| match &diff.state_after.as_ref()?.data {
+            LedgerEntryData::ContractData(data) => Some(LedgerKey::ContractData(LedgerKeyContractData {
+                contract: data.contract.clone(),
+                key: data.key.clone(),
+                durability: data.durability,
+            })),
+            _ => None,
+        })
+        .collect();
+    for (index, (entry, credentials, nonce)) in nonces.iter().enumerate() {
+        // Two entries with one nonce cannot both be consumed.
+        let repeated = nonces[..index].iter().any(|(_, _, earlier)| earlier == nonce);
+        if repeated || !created.contains(nonce) {
+            return Ok(CheckOutcome::Refused(refusal(
+                format!(
+                    "unused-authorization-entry: the run did not consume the nonce of the entry of {} authorizing {}, so it did not verify it",
+                    address(&credentials.address),
                     root_function(&entry.root_invocation.function)
-                )))
-            }
+                ),
+                &enforced.diagnostic_events,
+            )));
         }
     }
     Ok(CheckOutcome::Accepted)
 }
 
-/// Whose authorization an entry is: source-account credentials are the
-/// source's.
-fn credentials_address(credentials: &SorobanCredentials, source: &AccountId) -> ScAddress {
+/// An entry's address credentials; source-account credentials have none.
+fn address_credentials(credentials: &SorobanCredentials) -> Option<&SorobanAddressCredentials> {
     match credentials {
-        SorobanCredentials::SourceAccount => ScAddress::Account(source.clone()),
-        SorobanCredentials::Address(c) | SorobanCredentials::AddressV2(c) => c.address.clone(),
-        SorobanCredentials::AddressWithDelegates(c) => c.address_credentials.address.clone(),
+        SorobanCredentials::SourceAccount => None,
+        SorobanCredentials::Address(c) | SorobanCredentials::AddressV2(c) => Some(c),
+        SorobanCredentials::AddressWithDelegates(c) => Some(&c.address_credentials),
     }
+}
+
+/// The ledger key the host writes when it consumes an entry's nonce.
+fn nonce_key(credentials: &SorobanAddressCredentials) -> LedgerKey {
+    LedgerKey::ContractData(LedgerKeyContractData {
+        contract: credentials.address.clone(),
+        key: ScVal::LedgerKeyNonce(ScNonceKey { nonce: credentials.nonce }),
+        durability: ContractDataDurability::Temporary,
+    })
 }
 
 fn root_function(function: &SorobanAuthorizedFunction) -> String {
@@ -221,12 +222,12 @@ fn root_function(function: &SorobanAuthorizedFunction) -> String {
     }
 }
 
-/// The host's error, then every error the host or a contract reported on the
-/// way, in order: `[contract] error: message`. A refusal inside an account's
+/// `headline`, then every error the host or a contract reported on the way,
+/// in order: `[contract] error: message`. A refusal inside an account's
 /// `__check_auth` (a verifier trap, the account's own error code) shows here,
 /// not only the `require_auth` failure it became.
-fn refusal(error: &HostError, events: &[DiagnosticEvent]) -> String {
-    let mut parts = vec![format!("{:?}", error.error)];
+fn refusal(headline: String, events: &[DiagnosticEvent]) -> String {
+    let mut parts = vec![headline];
     for event in events {
         let ContractEventBody::V0(body) = &event.event.body;
         if body.topics.first() != Some(&ScVal::Symbol("error".try_into().expect("a valid symbol"))) {
