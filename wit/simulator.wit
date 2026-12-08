@@ -182,9 +182,46 @@ world simulator {
         trace-unavailable(trace-fallback),
     }
 
+    // The ledger a checked call runs against.
+    record check-ledger {
+        protocol-version: u32,              // must be this component's host protocol
+        sequence-number: u32,               // signature expirations and TTLs are judged against it
+        close-time: u64,
+        base-reserve: u32,                  // stroops, from the ledger header
+        entries: list<ledger-entry>,        // present entries (incl. the ConfigSetting entries)
+        known-absent-keys: list<list<u8>>,  // LedgerKey XDR proven absent
+    }
+
+    record check-request {
+        network-passphrase: string,
+        transaction-xdr: list<u8>,          // stellar-xdr TransactionEnvelope: one InvokeHostFunction op and its signed auth
+        ledger: check-ledger,
+    }
+
+    variant check-outcome {
+        accepted,                           // the call succeeded and every supplied entry was consumed by a require_auth and verified
+        refused(string),                    // the host or a contract refused (the error and its diagnostics), or "unused-authorization-entry: ..." for an entry not matched to any authorization the call required
+        needs-state(list<list<u8>>),        // LedgerKey XDR the call read that the ledger neither held nor listed absent
+    }
+
     export simulate: func(request: request) -> result<outcome, string>;
     export simulate-transaction: func(request: transaction-request) -> result<outcome, string>;
     export simulate-trace: func(request: request) -> result<trace-outcome, string>;
     export run-fixture: func() -> result<list<u8>, string>;
+    // Run the transaction's contract call with its signed authorization
+    // entries in enforcing mode; nothing is submitted. The envelope's own
+    // signatures are not checked, so an entry with source-account
+    // credentials is refused. So is an entry not matched (by address and
+    // whole root invocation) to an authorization the call requires, since
+    // the check did not verify it: accepted means every supplied entry was
+    // consumed and verified. Known limits, where the match fails closed and
+    // refuses an entry the enforcing host would verify: an entry for a
+    // delegated or G-address signer that an account's __check_auth asks
+    // for; an entry whose signed tree differs from the tree the call
+    // requires, such as an extra signed sub-invocation; several entries for
+    // one address. Tracking exactly which entries the enforcing run
+    // consumed is future work. Err: the request cannot be checked (bad XDR,
+    // not exactly one InvokeHostFunction op, another protocol).
+    export check-authorization: func(request: check-request) -> result<check-outcome, string>;
     export network-session;
 }
