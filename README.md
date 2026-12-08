@@ -70,8 +70,10 @@ host, so the one `soroban-sim` binary runs both protocols and the protocol-30
 component builds for `wasm32-wasip2` from `soroban-sim-component-p30`. `soroban-sim-host` (29.0.2) is the isolated
 upstream application host used for exact native metering; its
 [`UPSTREAM.json`](crates/soroban-sim-host/UPSTREAM.json) records which
-`soroban-env-host` release it copies. The TypeScript package
-`@theahaco/soroban-sim` (`packages/soroban-sim`) is not published to npm yet.
+`soroban-env-host` release it copies. The browser package
+`@theahaco/soroban-sim` (`packages/soroban-sim`) carries both components, one
+per host protocol; the release workflow publishes it to npm with each
+`soroban-sim-component` release once the `NPM_TOKEN` secret is set.
 See [Publishing and release maintenance](docs/releases.md) for how releases are
 cut, verified and recovered.
 
